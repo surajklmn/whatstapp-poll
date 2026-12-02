@@ -59,6 +59,8 @@ TIMEZONE=Asia/Kathmandu
 POLL_QUESTION=Food today? 🍲
 POLL_OPTIONS=Yes, No
 POLL_SELECTABLE_COUNT=1
+POLL_CLOSE_TIME=10:00
+POLL_CLOSED_MESSAGE=⏰ Poll has been closed. Please call Maya didi to add your entry.
 ```
 *(Note: Chat commands like `/tea` and `/poll` work even if `TARGET_GROUP_ID` is left empty).*
 

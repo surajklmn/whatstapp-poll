@@ -28,12 +28,14 @@ import (
 
 // Config holds all bot settings loaded from environment or defaults
 type Config struct {
-	TargetGroupID   string
-	CronSchedule    string
-	Timezone        string
-	PollQuestion    string
-	PollOptions     []string
-	SelectableCount int
+	TargetGroupID     string
+	CronSchedule      string
+	Timezone          string
+	PollQuestion      string
+	PollOptions       []string
+	SelectableCount   int
+	PollCloseTime     string
+	PollClosedMessage string
 }
 
 func init() {
@@ -66,12 +68,14 @@ func loadConfig() Config {
 	_ = godotenv.Load()
 
 	return Config{
-		TargetGroupID:   getEnv("TARGET_GROUP_ID", ""),
-		CronSchedule:    getEnv("CRON_SCHEDULE", "0 7 * * 1-5"), // 7:00 AM Mon-Fri (excluding Sat & Sun)
-		Timezone:        getEnv("TIMEZONE", "Asia/Kathmandu"),
-		PollQuestion:    getEnv("POLL_QUESTION", "Food today? 🍲"),
-		PollOptions:     splitOptions(getEnv("POLL_OPTIONS", "Yes, No")),
-		SelectableCount: getEnvInt("POLL_SELECTABLE_COUNT", 1),
+		TargetGroupID:     getEnv("TARGET_GROUP_ID", ""),
+		CronSchedule:      getEnv("CRON_SCHEDULE", "0 7 * * 1-5"), // 7:00 AM Mon-Fri (excluding Sat & Sun)
+		Timezone:          getEnv("TIMEZONE", "Asia/Kathmandu"),
+		PollQuestion:      getEnv("POLL_QUESTION", "Food today? 🍲"),
+		PollOptions:       splitOptions(getEnv("POLL_OPTIONS", "Yes, No")),
+		SelectableCount:   getEnvInt("POLL_SELECTABLE_COUNT", 1),
+		PollCloseTime:     getEnv("POLL_CLOSE_TIME", "10:00"),
+		PollClosedMessage: getEnv("POLL_CLOSED_MESSAGE", "⏰ Poll has been closed. Please call Maya didi to add your entry."),
 	}
 }
 
@@ -106,26 +110,200 @@ func splitOptions(raw string) []string {
 	return result
 }
 
-// createAndSendPoll creates and sends a WhatsApp poll message to a specific chat/group
-func createAndSendPoll(client *whatsmeow.Client, chat types.JID, question string, options []string, selectableCount int) error {
+type clockTime struct {
+	Hour   int
+	Minute int
+	Second int
+}
+
+// parseCloseTime parses a daily close time string (e.g., "10:00", "10:00 AM").
+// Returning (nil, nil) disables auto-close (for values like "none" or "off").
+func parseCloseTime(raw string) (*clockTime, error) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "none", "off", "disabled":
+		return nil, nil
+	}
+
+	layouts := []string{
+		"15:04",
+		"15:04:05",
+		"3:04 PM",
+		"3:04PM",
+		"3 PM",
+		"3PM",
+	}
+	upper := strings.ToUpper(trimmed)
+	for _, layout := range layouts {
+		if parsed, err := time.Parse(layout, upper); err == nil {
+			return &clockTime{
+				Hour:   parsed.Hour(),
+				Minute: parsed.Minute(),
+				Second: parsed.Second(),
+			}, nil
+		}
+	}
+	return nil, fmt.Errorf("invalid POLL_CLOSE_TIME %q (expected HH:MM like 10:00)", raw)
+}
+
+// computePollEndTime returns the next occurrence of closeTime after now in loc.
+func computePollEndTime(now time.Time, closeTime *clockTime, loc *time.Location) *time.Time {
+	if closeTime == nil {
+		return nil
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	localNow := now.In(loc)
+	end := time.Date(
+		localNow.Year(), localNow.Month(), localNow.Day(),
+		closeTime.Hour, closeTime.Minute, closeTime.Second, 0,
+		loc,
+	)
+	if !end.After(localNow) {
+		end = end.AddDate(0, 0, 1)
+	}
+	return &end
+}
+
+func loadLocation(timezone string) *time.Location {
+	if timezone == "Local" || timezone == "" {
+		return time.Local
+	}
+	loc, err := time.LoadLocation(timezone)
+	if err != nil {
+		fmt.Printf("Warning: Invalid timezone '%s', defaulting to Local: %v\n", timezone, err)
+		return time.Local
+	}
+	return loc
+}
+
+func buildPollMessage(client *whatsmeow.Client, question string, options []string, selectableCount int, endTime *time.Time) *waE2E.Message {
 	pollMsg := client.BuildPollCreation(question, options, selectableCount)
+	if endTime != nil && pollMsg.PollCreationMessage != nil {
+		pollMsg.PollCreationMessage.EndTime = proto.Int64(endTime.Unix())
+	}
+	return pollMsg
+}
+
+func resolveClosedMessage(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "none", "off", "disabled":
+		return ""
+	default:
+		return trimmed
+	}
+}
+
+type pendingPollClose struct {
+	PollID  string
+	ChatJID string
+	CloseAt time.Time
+}
+
+func initPollCloseTable(db *sql.DB) error {
+	_, err := db.Exec(`
+		CREATE TABLE IF NOT EXISTS bot_poll_closes (
+			poll_id TEXT PRIMARY KEY,
+			chat_jid TEXT NOT NULL,
+			close_at INTEGER NOT NULL
+		)
+	`)
+	return err
+}
+
+func savePendingPollClose(db *sql.DB, pollID, chatJID string, closeAt time.Time) error {
+	_, err := db.Exec(
+		`INSERT OR REPLACE INTO bot_poll_closes (poll_id, chat_jid, close_at) VALUES (?, ?, ?)`,
+		pollID, chatJID, closeAt.Unix(),
+	)
+	return err
+}
+
+func deletePendingPollClose(db *sql.DB, pollID string) error {
+	_, err := db.Exec(`DELETE FROM bot_poll_closes WHERE poll_id = ?`, pollID)
+	return err
+}
+
+func loadPendingPollCloses(db *sql.DB, now time.Time) ([]pendingPollClose, error) {
+	if _, err := db.Exec(`DELETE FROM bot_poll_closes WHERE close_at <= ?`, now.Unix()); err != nil {
+		return nil, err
+	}
+	rows, err := db.Query(`SELECT poll_id, chat_jid, close_at FROM bot_poll_closes WHERE close_at > ?`, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var pending []pendingPollClose
+	for rows.Next() {
+		var item pendingPollClose
+		var closeUnix int64
+		if err := rows.Scan(&item.PollID, &item.ChatJID, &closeUnix); err != nil {
+			return nil, err
+		}
+		item.CloseAt = time.Unix(closeUnix, 0)
+		pending = append(pending, item)
+	}
+	return pending, rows.Err()
+}
+
+func startPollCloseTimer(ctx context.Context, db *sql.DB, client *whatsmeow.Client, chat types.JID, pollID string, closeAt time.Time, closedMsg string) {
+	if closedMsg == "" {
+		return
+	}
+	go func() {
+		delay := time.Until(closeAt)
+		if delay < 0 {
+			delay = 0
+		}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			if err := sendTextMessage(client, chat, closedMsg); err != nil {
+				fmt.Printf("[%s] Failed to send poll closed notice to %s: %v\n",
+					time.Now().Format("15:04:05"), chat.String(), err)
+			} else {
+				fmt.Printf("[%s] Sent poll closed notice to %s (PollID: %s)\n",
+					time.Now().Format("15:04:05"), chat.String(), pollID)
+			}
+			if db != nil {
+				_ = deletePendingPollClose(db, pollID)
+			}
+		}
+	}()
+}
+
+// createAndSendPoll creates and sends a WhatsApp poll message to a specific chat/group
+func createAndSendPoll(client *whatsmeow.Client, chat types.JID, question string, options []string, selectableCount int, endTime *time.Time) (types.MessageID, error) {
+	pollMsg := buildPollMessage(client, question, options, selectableCount, endTime)
 	resp, err := client.SendMessage(context.Background(), chat, pollMsg)
 	if err != nil {
-		return err
+		return "", err
 	}
-	fmt.Printf("[%s] Poll posted to %s (MsgID: %s): '%s'\n",
-		time.Now().Format("15:04:05"), chat.String(), resp.ID, question)
-	return nil
+	closeInfo := ""
+	if endTime != nil {
+		closeInfo = fmt.Sprintf(", closes at %s", endTime.Format("2006-01-02 15:04:05 MST"))
+	}
+	fmt.Printf("[%s] Poll posted to %s (MsgID: %s%s): '%s'\n",
+		time.Now().Format("15:04:05"), chat.String(), resp.ID, closeInfo, question)
+	return resp.ID, nil
 }
 
 // sendTextMessage sends a simple text response
-func sendTextMessage(client *whatsmeow.Client, chat types.JID, text string) {
+func sendTextMessage(client *whatsmeow.Client, chat types.JID, text string) error {
 	_, err := client.SendMessage(context.Background(), chat, &waE2E.Message{
 		Conversation: proto.String(text),
 	})
 	if err != nil {
 		fmt.Printf("Failed to send text reply: %v\n", err)
 	}
+	return err
 }
 
 // extractMessageText extracts plain text from incoming messages, unwrapping nested containers
@@ -197,12 +375,13 @@ func handleIncomingMessage(client *whatsmeow.Client, evt *events.Message) {
 	// Command: /food
 	if lowerText == "/food" || strings.HasPrefix(lowerText, "/food ") {
 		fmt.Printf("[Executing /food] in %s\n", chat.String())
-		err := createAndSendPoll(
+		_, err := createAndSendPoll(
 			client,
 			chat,
 			"Food today? 🍲",
 			[]string{"Yes 👍", "No ❌"},
 			1,
+			nil,
 		)
 		if err != nil {
 			fmt.Printf("Error creating food poll: %v\n", err)
@@ -213,12 +392,13 @@ func handleIncomingMessage(client *whatsmeow.Client, evt *events.Message) {
 	// Command: /tea
 	if lowerText == "/tea" || strings.HasPrefix(lowerText, "/tea ") {
 		fmt.Printf("[Executing /tea] in %s\n", chat.String())
-		err := createAndSendPoll(
+		_, err := createAndSendPoll(
 			client,
 			chat,
 			"Tea time! ☕ Who is in?",
 			[]string{"Yes ☕", "No ❌"},
 			1,
+			nil,
 		)
 		if err != nil {
 			fmt.Printf("Error creating tea poll: %v\n", err)
@@ -229,12 +409,13 @@ func handleIncomingMessage(client *whatsmeow.Client, evt *events.Message) {
 	// Command: /coffee
 	if lowerText == "/coffee" || strings.HasPrefix(lowerText, "/coffee ") {
 		fmt.Printf("[Executing /coffee] in %s\n", chat.String())
-		err := createAndSendPoll(
+		_, err := createAndSendPoll(
 			client,
 			chat,
 			"Coffee break! ☕ Who is joining?",
 			[]string{"Yes ☕", "No ❌"},
 			1,
+			nil,
 		)
 		if err != nil {
 			fmt.Printf("Error creating coffee poll: %v\n", err)
@@ -292,7 +473,7 @@ func handleIncomingMessage(client *whatsmeow.Client, evt *events.Message) {
 			return
 		}
 
-		err := createAndSendPoll(client, chat, question, options, 1)
+		_, err := createAndSendPoll(client, chat, question, options, 1, nil)
 		if err != nil {
 			sendTextMessage(client, chat, fmt.Sprintf("❌ Failed to create poll: %v", err))
 		}
@@ -430,6 +611,14 @@ func main() {
 	// Print groups
 	printGroups(client)
 
+	loc := loadLocation(cfg.Timezone)
+	closeTime, err := parseCloseTime(cfg.PollCloseTime)
+	if err != nil {
+		fmt.Printf("Warning: %v; defaulting to 10:00\n", err)
+		closeTime = &clockTime{Hour: 10, Minute: 0, Second: 0}
+	}
+	closedMsg := resolveClosedMessage(cfg.PollClosedMessage)
+
 	// Immediate test flag
 	if *testNow {
 		fmt.Println("\n[Mode] --test-now flag detected. Sending immediate poll test...")
@@ -438,7 +627,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "Error: Invalid TARGET_GROUP_ID: %v\n", err)
 			os.Exit(1)
 		}
-		if err := createAndSendPoll(client, targetJID, cfg.PollQuestion, cfg.PollOptions, cfg.SelectableCount); err != nil {
+		endTime := computePollEndTime(time.Now(), closeTime, loc)
+		if _, err := createAndSendPoll(client, targetJID, cfg.PollQuestion, cfg.PollOptions, cfg.SelectableCount, endTime); err != nil {
 			fmt.Fprintf(os.Stderr, "Error sending poll: %v\n", err)
 			os.Exit(1)
 		}
@@ -452,25 +642,46 @@ func main() {
 		fmt.Println("        but chat commands like /tea, /coffee, and /poll are ACTIVE in all groups!")
 	}
 
-	// 6. Setup Cron Scheduler for Daily Poll
-	var loc *time.Location
-	if cfg.Timezone == "Local" || cfg.Timezone == "" {
-		loc = time.Local
-	} else {
-		var err error
-		loc, err = time.LoadLocation(cfg.Timezone)
-		if err != nil {
-			fmt.Printf("Warning: Invalid timezone '%s', defaulting to Local: %v\n", cfg.Timezone, err)
-			loc = time.Local
+	botCtx, cancelBot := context.WithCancel(context.Background())
+	defer cancelBot()
+
+	if err := initPollCloseTable(db); err != nil {
+		fmt.Printf("Warning: Failed to initialize poll close table: %v\n", err)
+	} else if closedMsg != "" {
+		if pending, err := loadPendingPollCloses(db, time.Now()); err != nil {
+			fmt.Printf("Warning: Failed to load pending poll closes: %v\n", err)
+		} else {
+			for _, item := range pending {
+				chatJID, err := types.ParseJID(item.ChatJID)
+				if err != nil {
+					_ = deletePendingPollClose(db, item.PollID)
+					continue
+				}
+				fmt.Printf("Resuming pending poll close notice for %s at %s\n",
+					chatJID.String(), item.CloseAt.In(loc).Format("2006-01-02 15:04:05 MST"))
+				startPollCloseTimer(botCtx, db, client, chatJID, item.PollID, item.CloseAt, closedMsg)
+			}
 		}
 	}
 
+	// 6. Setup Cron Scheduler for Daily Poll
 	c := cron.New(cron.WithLocation(loc))
 	if cfg.TargetGroupID != "" {
 		targetJID, err := types.ParseJID(cfg.TargetGroupID)
 		if err == nil {
 			_, err = c.AddFunc(cfg.CronSchedule, func() {
-				_ = createAndSendPoll(client, targetJID, cfg.PollQuestion, cfg.PollOptions, cfg.SelectableCount)
+				endTime := computePollEndTime(time.Now(), closeTime, loc)
+				pollID, err := createAndSendPoll(client, targetJID, cfg.PollQuestion, cfg.PollOptions, cfg.SelectableCount, endTime)
+				if err != nil {
+					fmt.Printf("Error sending scheduled poll: %v\n", err)
+					return
+				}
+				if endTime != nil && closedMsg != "" {
+					if err := savePendingPollClose(db, string(pollID), targetJID.String(), *endTime); err != nil {
+						fmt.Printf("Warning: Failed to persist pending poll close: %v\n", err)
+					}
+					startPollCloseTimer(botCtx, db, client, targetJID, string(pollID), *endTime, closedMsg)
+				}
 			})
 			if err != nil {
 				fmt.Printf("Failed to register cron schedule: %v\n", err)
@@ -482,7 +693,13 @@ func main() {
 	fmt.Printf("\n[Bot Ready & Listening for Chat Commands]\n")
 	fmt.Printf("• Commands: /tea, /coffee, /poll, /help\n")
 	if cfg.TargetGroupID != "" {
-		fmt.Printf("• Daily Poll: '%s' (Timezone: %s) -> %s\n", cfg.CronSchedule, loc.String(), cfg.TargetGroupID)
+		if closeTime != nil {
+			fmt.Printf("• Daily Poll: '%s' -> auto-closes at %02d:%02d (Timezone: %s) -> %s\n",
+				cfg.CronSchedule, closeTime.Hour, closeTime.Minute, loc.String(), cfg.TargetGroupID)
+		} else {
+			fmt.Printf("• Daily Poll: '%s' (Auto-close: disabled, Timezone: %s) -> %s\n",
+				cfg.CronSchedule, loc.String(), cfg.TargetGroupID)
+		}
 	}
 	fmt.Println("\nPress Ctrl+C to stop.")
 
@@ -492,6 +709,7 @@ func main() {
 	<-sigChan
 
 	fmt.Println("\nGracefully shutting down...")
+	cancelBot()
 	c.Stop()
 	client.Disconnect()
 	fmt.Println("Goodbye!")
