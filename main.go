@@ -35,6 +35,7 @@ type Config struct {
 	PollOptions       []string
 	SelectableCount   int
 	PollCloseTime     string
+	PollDuration      string
 	PollClosedMessage string
 }
 
@@ -75,6 +76,7 @@ func loadConfig() Config {
 		PollOptions:       splitOptions(getEnv("POLL_OPTIONS", "Yes, No")),
 		SelectableCount:   getEnvInt("POLL_SELECTABLE_COUNT", 1),
 		PollCloseTime:     getEnv("POLL_CLOSE_TIME", "10:00"),
+		PollDuration:      getEnv("POLL_DURATION", ""),
 		PollClosedMessage: getEnv("POLL_CLOSED_MESSAGE", "⏰ Poll has been closed. Please call Maya didi to add your entry."),
 	}
 }
@@ -146,13 +148,32 @@ func parseCloseTime(raw string) (*clockTime, error) {
 	return nil, fmt.Errorf("invalid POLL_CLOSE_TIME %q (expected HH:MM like 10:00)", raw)
 }
 
-// computePollEndTime returns the next occurrence of closeTime after now in loc.
-func computePollEndTime(now time.Time, closeTime *clockTime, loc *time.Location) *time.Time {
-	if closeTime == nil {
-		return nil
+// parsePollDuration parses a duration string like "2h" or "90m".
+// Returning (0, nil) means duration-based closing is disabled.
+func parsePollDuration(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "none", "off", "disabled":
+		return 0, nil
 	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid POLL_DURATION %q (expected positive duration like 2h or 90m)", raw)
+	}
+	return d, nil
+}
+
+// computePollEndTime returns now+duration if duration > 0, or the next occurrence of closeTime after now in loc.
+func computePollEndTime(now time.Time, closeTime *clockTime, duration time.Duration, loc *time.Location) *time.Time {
 	if loc == nil {
 		loc = time.Local
+	}
+	if duration > 0 {
+		end := now.In(loc).Add(duration)
+		return &end
+	}
+	if closeTime == nil {
+		return nil
 	}
 	localNow := now.In(loc)
 	end := time.Date(
@@ -181,7 +202,8 @@ func loadLocation(timezone string) *time.Location {
 func buildPollMessage(client *whatsmeow.Client, question string, options []string, selectableCount int, endTime *time.Time) *waE2E.Message {
 	pollMsg := client.BuildPollCreation(question, options, selectableCount)
 	if endTime != nil && pollMsg.PollCreationMessage != nil {
-		pollMsg.PollCreationMessage.EndTime = proto.Int64(endTime.Unix())
+		// WhatsApp expects PollCreationMessage.endTime in Unix milliseconds.
+		pollMsg.PollCreationMessage.EndTime = proto.Int64(endTime.UnixMilli())
 	}
 	return pollMsg
 }
@@ -617,6 +639,11 @@ func main() {
 		fmt.Printf("Warning: %v; defaulting to 10:00\n", err)
 		closeTime = &clockTime{Hour: 10, Minute: 0, Second: 0}
 	}
+	pollDuration, err := parsePollDuration(cfg.PollDuration)
+	if err != nil {
+		fmt.Printf("Warning: %v; ignoring POLL_DURATION\n", err)
+		pollDuration = 0
+	}
 	closedMsg := resolveClosedMessage(cfg.PollClosedMessage)
 
 	// Immediate test flag
@@ -627,7 +654,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "Error: Invalid TARGET_GROUP_ID: %v\n", err)
 			os.Exit(1)
 		}
-		endTime := computePollEndTime(time.Now(), closeTime, loc)
+		endTime := computePollEndTime(time.Now(), closeTime, pollDuration, loc)
 		if _, err := createAndSendPoll(client, targetJID, cfg.PollQuestion, cfg.PollOptions, cfg.SelectableCount, endTime); err != nil {
 			fmt.Fprintf(os.Stderr, "Error sending poll: %v\n", err)
 			os.Exit(1)
@@ -670,7 +697,7 @@ func main() {
 		targetJID, err := types.ParseJID(cfg.TargetGroupID)
 		if err == nil {
 			_, err = c.AddFunc(cfg.CronSchedule, func() {
-				endTime := computePollEndTime(time.Now(), closeTime, loc)
+				endTime := computePollEndTime(time.Now(), closeTime, pollDuration, loc)
 				pollID, err := createAndSendPoll(client, targetJID, cfg.PollQuestion, cfg.PollOptions, cfg.SelectableCount, endTime)
 				if err != nil {
 					fmt.Printf("Error sending scheduled poll: %v\n", err)
@@ -693,7 +720,10 @@ func main() {
 	fmt.Printf("\n[Bot Ready & Listening for Chat Commands]\n")
 	fmt.Printf("• Commands: /tea, /coffee, /poll, /help\n")
 	if cfg.TargetGroupID != "" {
-		if closeTime != nil {
+		if pollDuration > 0 {
+			fmt.Printf("• Daily Poll: '%s' -> open for %s (Timezone: %s) -> %s\n",
+				cfg.CronSchedule, pollDuration, loc.String(), cfg.TargetGroupID)
+		} else if closeTime != nil {
 			fmt.Printf("• Daily Poll: '%s' -> auto-closes at %02d:%02d (Timezone: %s) -> %s\n",
 				cfg.CronSchedule, closeTime.Hour, closeTime.Minute, loc.String(), cfg.TargetGroupID)
 		} else {

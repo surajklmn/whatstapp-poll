@@ -44,6 +44,22 @@ func TestParseCloseTime(t *testing.T) {
 	}
 }
 
+func TestParsePollDuration(t *testing.T) {
+	if d, err := parsePollDuration("2h"); err != nil || d != 2*time.Hour {
+		t.Fatalf("got (%v, %v), want (2h, nil)", d, err)
+	}
+	for _, disabled := range []string{"", "none", "OFF"} {
+		if d, err := parsePollDuration(disabled); err != nil || d != 0 {
+			t.Fatalf("parsePollDuration(%q) = (%v, %v), want (0, nil)", disabled, d, err)
+		}
+	}
+	for _, invalid := range []string{"0s", "-1h", "abc"} {
+		if _, err := parsePollDuration(invalid); err == nil {
+			t.Fatalf("expected error for %q", invalid)
+		}
+	}
+}
+
 func TestComputePollEndTime(t *testing.T) {
 	loc, err := time.LoadLocation("Asia/Kathmandu")
 	if err != nil {
@@ -53,7 +69,7 @@ func TestComputePollEndTime(t *testing.T) {
 
 	t.Run("before 10am uses same day", func(t *testing.T) {
 		now := time.Date(2026, 12, 2, 7, 0, 0, 0, loc)
-		got := computePollEndTime(now, closeAt, loc)
+		got := computePollEndTime(now, closeAt, 0, loc)
 		want := time.Date(2026, 12, 2, 10, 0, 0, 0, loc)
 		if got == nil || !got.Equal(want) {
 			t.Fatalf("got %v, want %v", got, want)
@@ -62,16 +78,25 @@ func TestComputePollEndTime(t *testing.T) {
 
 	t.Run("at or after 10am rolls to next day", func(t *testing.T) {
 		now := time.Date(2026, 12, 2, 10, 0, 0, 0, loc)
-		got := computePollEndTime(now, closeAt, loc)
+		got := computePollEndTime(now, closeAt, 0, loc)
 		want := time.Date(2026, 12, 3, 10, 0, 0, 0, loc)
 		if got == nil || !got.Equal(want) {
 			t.Fatalf("got %v, want %v", got, want)
 		}
 	})
 
-	t.Run("nil closeTime returns nil", func(t *testing.T) {
+	t.Run("duration overrides closeTime", func(t *testing.T) {
+		now := time.Date(2026, 12, 2, 8, 0, 0, 0, loc)
+		got := computePollEndTime(now, closeAt, 2*time.Hour, loc)
+		want := time.Date(2026, 12, 2, 10, 0, 0, 0, loc)
+		if got == nil || !got.Equal(want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("nil closeTime and zero duration returns nil", func(t *testing.T) {
 		now := time.Date(2026, 12, 2, 7, 0, 0, 0, loc)
-		if got := computePollEndTime(now, nil, loc); got != nil {
+		if got := computePollEndTime(now, nil, 0, loc); got != nil {
 			t.Fatalf("got %v, want nil", got)
 		}
 	})
@@ -86,8 +111,8 @@ func TestBuildPollMessage(t *testing.T) {
 	if withEnd.PollCreationMessage == nil {
 		t.Fatal("expected PollCreationMessage to be non-nil")
 	}
-	if withEnd.PollCreationMessage.EndTime == nil || *withEnd.PollCreationMessage.EndTime != end.Unix() {
-		t.Fatalf("got EndTime %v, want %d", withEnd.PollCreationMessage.EndTime, end.Unix())
+	if withEnd.PollCreationMessage.EndTime == nil || *withEnd.PollCreationMessage.EndTime != end.UnixMilli() {
+		t.Fatalf("got EndTime %v, want %d", withEnd.PollCreationMessage.EndTime, end.UnixMilli())
 	}
 
 	withoutEnd := buildPollMessage(client, "Food today?", []string{"Yes", "No"}, 1, nil)

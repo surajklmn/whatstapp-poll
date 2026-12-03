@@ -60,6 +60,8 @@ POLL_QUESTION=Food today? 🍲
 POLL_OPTIONS=Yes, No
 POLL_SELECTABLE_COUNT=1
 POLL_CLOSE_TIME=10:00
+# Optional: keep poll open for a fixed duration from start (e.g. 2h); overrides POLL_CLOSE_TIME
+# POLL_DURATION=2h
 POLL_CLOSED_MESSAGE=⏰ Poll has been closed. Please call Maya didi to add your entry.
 ```
 *(Note: Chat commands like `/tea` and `/poll` work even if `TARGET_GROUP_ID` is left empty).*
