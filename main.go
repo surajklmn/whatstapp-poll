@@ -73,7 +73,7 @@ func loadConfig() Config {
 		CronSchedule:      getEnv("CRON_SCHEDULE", "0 7 * * 1-5"), // 7:00 AM Mon-Fri (excluding Sat & Sun)
 		Timezone:          getEnv("TIMEZONE", "Asia/Kathmandu"),
 		PollQuestion:      getEnv("POLL_QUESTION", "Food today? 🍲"),
-		PollOptions:       splitOptions(getEnv("POLL_OPTIONS", "Yes, No")),
+		PollOptions:       splitOptions(getEnv("POLL_OPTIONS", "Veg, Non-Veg")),
 		SelectableCount:   getEnvInt("POLL_SELECTABLE_COUNT", 1),
 		PollCloseTime:     getEnv("POLL_CLOSE_TIME", "10:00"),
 		PollDuration:      getEnv("POLL_DURATION", ""),
@@ -107,7 +107,7 @@ func splitOptions(raw string) []string {
 		}
 	}
 	if len(result) == 0 {
-		return []string{"Yes", "No"}
+		return []string{"Veg", "Non-Veg"}
 	}
 	return result
 }

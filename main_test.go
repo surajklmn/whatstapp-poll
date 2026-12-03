@@ -176,3 +176,10 @@ func TestPendingPollCloseStore(t *testing.T) {
 		t.Fatalf("expected 0 pending closes after delete, got %+v", pending)
 	}
 }
+
+func TestSplitOptionsDefault(t *testing.T) {
+	got := splitOptions("  ,  ")
+	if len(got) != 2 || got[0] != "Veg" || got[1] != "Non-Veg" {
+		t.Fatalf("got %v, want [Veg Non-Veg]", got)
+	}
+}

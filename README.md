@@ -57,7 +57,7 @@ CRON_SCHEDULE=0 7 * * 1-5
 TIMEZONE=Asia/Kathmandu
 
 POLL_QUESTION=Food today? 🍲
-POLL_OPTIONS=Yes, No
+POLL_OPTIONS=Veg, Non-Veg
 POLL_SELECTABLE_COUNT=1
 POLL_CLOSE_TIME=10:00
 # Optional: keep poll open for a fixed duration from start (e.g. 2h); overrides POLL_CLOSE_TIME
